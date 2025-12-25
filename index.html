@@ -1,0 +1,233 @@
+
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BerryBloom IoT Farm - Dashboard (ThingSpeak + Chart.js)</title>
+
+  <!-- Chart.js via CDN (resmi) -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <!-- Tips: Jika ingin sumbu waktu 'time scale', tambahkan adapter date-fns/moment.
+       Untuk sederhana, kita pakai label string dari 'created_at' di sumbu X. -->
+
+  <style>
+    :root {
+      --blue: #007bff;
+      --green: #28a745;
+      --yellow: #ffc107;
+      --red: #d62020;
+      --purple: #6f42c1;
+      --bg: #f8f9fa;
+      --card: #ffffff;
+      --text: #212529;
+      --muted: #6c757d;
+    }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, "Helvetica Neue", Arial, "Noto Sans", "Liberation Sans", sans-serif;
+      background: var(--bg); color: var(--text);
+    }
+    header {
+      padding: 16px 24px; background: var(--card); box-shadow: 0 1px 4px rgba(0,0,0,.08);
+      position: sticky; top: 0; z-index: 9;
+    }
+    h1 { margin: 0 0 6px; font-size: 20px; }
+    .sub { color: var(--muted); font-size: 13px; }
+    main {
+      max-width: 1200px; margin: 20px auto; padding: 0 16px;
+      display: grid; grid-template-columns: repeat(12, 1fr); grid-gap: 16px;
+    }
+    .card {
+      background: var(--card); border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,.06);
+      padding: 12px 12px 6px;
+    }
+    .span-12 { grid-column: span 12; }
+    .span-6 { grid-column: span 6; }
+    .span-4 { grid-column: span 4; }
+    canvas { width: 100%; height: 280px; }
+    .info {
+      display: grid; grid-template-columns: repeat(4, 1fr); grid-gap: 10px;
+      margin-bottom: 10px;
+    }
+    .kv {
+      background: #fff; border: 1px solid #eee; border-radius: 8px; padding: 8px 10px;
+    }
+    .kv .label { color: var(--muted); font-size: 12px; }
+    .kv .val   { font-weight: 600; font-size: 16px; }
+    footer {
+      text-align: center; color: var(--muted); font-size: 12px; padding: 16px;
+    }
+    .ok { color: var(--green); }
+    .bad { color: var(--red); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>BerryBloom IoT Farm — Web Dashboard</h1>
+    <div class="sub">Sumber data: ThingSpeak Channel (feeds.json) • Refresh otomatis</div>
+  </header>
+
+  <main>
+    <!-- Ringkasan nilai terbaru -->
+    <section class="card span-12">
+      <div class="info">
+        <div class="kv"><div class="label">Suhu (°C)</div><div id="vTemp" class="val">—</div></div>
+        <div class="kv"><div class="label">Kelembapan (%RH)</div><div id="vHum" class="val">—</div></div>
+        <div class="kv"><div class="label">Cahaya (%)</div><div id="vLight" class="val">—</div></div>
+        <div class="kv"><div class="label">Cuaca</div><div id="vWeather" class="val">—</div></div>
+      </div>
+      <div class="sub">Terakhir diperbarui: <span id="lastUpdate">—</span> • Status koneksi: <span id="connStatus">—</span></div>
+    </section>
+
+    <!-- Chart suhu & kelembapan -->
+    <section class="card span-6">
+      <h3>Suhu Udara (°C)</h3>
+      <canvas id="chartTemp"></canvas>
+    </section>
+    <section class="card span-6">
+      <h3>Kelembapan Udara (%RH)</h3>
+      <canvas id="chartHum"></canvas>
+    </section>
+
+    <!-- Chart cahaya -->
+    <section class="card span-6">
+      <h3>Intensitas Cahaya (%)</h3>
+      <canvas id="chartLight"></canvas>
+    </section>
+
+    <!-- Chart status relay & kode cuaca -->
+    <section class="card span-6">
+      <h3>Status Relay (0=OFF, 1=ON) — Step</h3>
+      <canvas id="chartRelay"></canvas>
+    </section>
+    <section class="card span-12">
+      <h3>Kode Cuaca (0=Gelap, 1=Mendung, 2=Cerah) — Step</h3>
+      <canvas id="chartWeather"></canvas>
+    </section>
+  </main>
+
+  <footer>
+    &copy; 2025 BerryBloom IoT Farm • Dibangun dengan ThingSpeak API [3](https://www.mathworks.com/help/thingspeak/readdata.html)[4](https://smartiot.vtt.fi/docs/channels) dan Chart.js [1](https://www.chartjs.org/docs/latest/getting-started/)
+  </footer>
+
+  <script>
+    // =================== KONFIGURASI ====================
+    const CHANNEL_ID   = 3212906 ;                 // <-- GANTI: Channel ID kamu
+    const READ_API_KEY = "https://api.thingspeak.com/channels/3212906/feeds.json?results=2";                     // <-- opsional: isi jika channel PRIVATE; kosongkan jika publik
+    const RESULTS      = 120;                    // ambil max N entri terbaru (<= 8000) [3](https://www.mathworks.com/help/thingspeak/readdata.html)
+    const REFRESH_MS   = 20000;                  // refresh tiap 20 detik
+
+    // Pemetaan field: sesuaikan dengan yang kamu pakai
+    // field1=Suhu(°C), field2=Kelembapan(%RH), field3=Cahaya(%), field4=Relay(0/1), field5=Cuaca(0/1/2)
+    const FIELD_TEMP    = "field1";
+    const FIELD_HUM     = "field2";
+    const FIELD_LIGHT   = "field3";
+    const FIELD_RELAY   = "field4";
+    const FIELD_WEATHER = "field5";
+
+    // =================== UTIL ====================
+    const $ = (id) => document.getElementById(id);
+    function weatherLabel(code) {
+      const c = parseInt(code);
+      if (c === 0) return "Gelap";
+      if (c === 1) return "Mendung";
+      if (c === 2) return "Cerah";
+      return "—";
+    }
+    function fmtTime(s) {
+      // created_at format ISO (UTC) dari ThingSpeak; tampilkan lokal
+      try { return new Date(s).toLocaleString(); } catch { return s; }
+    }
+
+    // =================== INISIASI CHARTS ====================
+    const tempChart   = new Chart($("chartTemp"), {
+      type: "line",
+      data: { labels: [], datasets: [{ label: "Suhu (°C)", data: [], borderColor: "#007bff", backgroundColor: "rgba(0,123,255,0.15)", tension: 0.25 }] },
+      options: { responsive: true, scales: { y: { suggestedMin: 20, suggestedMax: 40 } } }
+    });
+    const humChart    = new Chart($("chartHum"), {
+      type: "line",
+      data: { labels: [], datasets: [{ label: "RH (%)", data: [], borderColor: "#28a745", backgroundColor: "rgba(40,167,69,0.15)", tension: 0.25 }] },
+      options: { responsive: true, scales: { y: { suggestedMin: 30, suggestedMax: 90 } } }
+    });
+    const lightChart  = new Chart($("chartLight"), {
+      type: "line",
+      data: { labels: [], datasets: [{ label: "Cahaya (%)", data: [], borderColor: "#ffc107", backgroundColor: "rgba(255,193,7,0.15)", tension: 0.1 }] },
+      options: { responsive: true, scales: { y: { suggestedMin: 0, suggestedMax: 100 } } }
+    });
+    const relayChart  = new Chart($("chartRelay"), {
+      type: "line",
+      data: { labels: [], datasets: [{ label: "Relay", data: [], borderColor: "#d62020", backgroundColor: "rgba(214,32,32,0.15)", stepped: true }] },
+      options: { responsive: true, scales: { y: { suggestedMin: 0, suggestedMax: 1, ticks: { stepSize: 1 } } } }
+    });
+    const weatherChart= new Chart($("chartWeather"), {
+      type: "line",
+      data: { labels: [], datasets: [{ label: "Cuaca (0/1/2)", data: [], borderColor: "#6f42c1", backgroundColor: "rgba(111,66,193,0.15)", stepped: true }] },
+      options: { responsive: true, scales: { y: { suggestedMin: 0, suggestedMax: 2, ticks: { stepSize: 1 } } } }
+    });
+
+    // =================== FETCH THINGSPEAK ====================
+    async function fetchThingSpeak() {
+      const base = "https://api.thingspeak.com/channels/" + CHANNEL_ID + "/feeds.json";
+      const params = new URLSearchParams();
+      if (READ_API_KEY) params.append("api_key", READ_API_KEY); // perlu jika channel private [4](https://smartiot.vtt.fi/docs/channels)
+      params.append("results", RESULTS);                        // jumlah entri yang diambil [3](https://www.mathworks.com/help/thingspeak/readdata.html)
+      const url = base + "?" + params.toString();
+
+      $("connStatus").textContent = "Mengambil data...";
+      $("connStatus").className = "";
+
+      try {
+        const res = await fetch(url, { cache: "no-store" });
+        if (!res.ok) throw new Error(res.status + " " + res.statusText);
+        const json = await res.json();
+
+        const feeds = json.feeds || [];
+        const labels = feeds.map(f => fmtTime(f.created_at)); // label sumbu X (string waktu)
+        const arrTemp   = feeds.map(f => parseFloat(f[FIELD_TEMP]));
+        const arrHum    = feeds.map(f => parseFloat(f[FIELD_HUM]));
+        const arrLight  = feeds.map(f => parseFloat(f[FIELD_LIGHT]));
+        const arrRelay  = feeds.map(f => parseInt(f[FIELD_RELAY]));
+        const arrWeather= feeds.map(f => parseInt(f[FIELD_WEATHER]));
+
+        // Update chart data
+        updateChart(tempChart,   labels, arrTemp);
+        updateChart(humChart,    labels, arrHum);
+        updateChart(lightChart,  labels, arrLight);
+        updateChart(relayChart,  labels, arrRelay);
+        updateChart(weatherChart,labels, arrWeather);
+
+        // Nilai terbaru (last entry)
+        const last = feeds[feeds.length - 1];
+        if (last) {
+          $("vTemp").textContent   = isFinite(last[FIELD_TEMP]) ? Number(last[FIELD_TEMP]).toFixed(1) : "—";
+          $("vHum").textContent    = isFinite(last[FIELD_HUM]) ? Number(last[FIELD_HUM]).toFixed(1) : "—";
+          $("vLight").textContent  = isFinite(last[FIELD_LIGHT]) ? Number(last[FIELD_LIGHT]).toFixed(0) : "—";
+          $("vWeather").textContent= weatherLabel(last[FIELD_WEATHER]);
+          $("lastUpdate").textContent = fmtTime(last.created_at);
+        } else {
+          $("vTemp").textContent = $("vHum").textContent = $("vLight").textContent = $("vWeather").textContent = "—";
+          $("lastUpdate").textContent = "—";
+        }
+
+        $("connStatus").textContent = "OK";
+        $("connStatus").className = "ok";
+      } catch (err) {
+        console.error(err);
+        $("connStatus").textContent = "Gagal: " + err.message;
+        $("connStatus").className = "bad";
+      }
+    }
+
+    function updateChart(chart, labels, data) {
+      chart.data.labels = labels;
+      chart.data.datasets[0].data = data;
+      chart.update();
+    }
+
+    // Jalankan pertama kali + interval
+    fetchThingSpeak();
+    setInterval(fetchThingSpeak, REFRESH_MS);
+  </script>
+</body>
+</html>
